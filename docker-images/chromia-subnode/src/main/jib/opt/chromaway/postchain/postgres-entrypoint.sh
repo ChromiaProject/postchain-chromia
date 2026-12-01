@@ -3,7 +3,8 @@
 
 set -e
 
-DEFAULT_PG_VERSION=16   # Initializes new versions
+DEFAULT_PG_VERSION="${POSTGRES_DEFAULT_VERSION:-16}"   # Initializes new versions
+INITDB_DIR="${POSTGRES_INITDB_DIR:-/docker-entrypoint-initdb.d}"
 
 echo "Detecting Postgres version"
 if [ -f "$PGDATA/PG_VERSION" ]; then
@@ -54,7 +55,6 @@ configure_allow_all_hosts() {
   # messes it up
   file_env 'POSTGRES_PASSWORD'
   if [ "$POSTGRES_PASSWORD" ]; then
-    pass="PASSWORD '$POSTGRES_PASSWORD'"
     authMethod=md5
   else
     # The - option suppresses leading tabs but *not* spaces. :)
@@ -71,12 +71,11 @@ configure_allow_all_hosts() {
       ****************************************************
 EOWARN
 
-    pass=
     authMethod=trust
   fi
   pg_hba_rule="host all all all $authMethod"
 
-  if ! egrep -q "^$pg_hba_rule" $PGDATA/pg_hba.conf; then
+  if ! grep -Eq "^$pg_hba_rule" "$PGDATA/pg_hba.conf"; then
     echo "Adding rule to pg_hba.conf: $pg_hba_rule"
     {
       echo
@@ -91,14 +90,14 @@ update_file_if_changed() {
   if [ "$content" != "$(cat "$file")" ]; then
     echo
     echo "Updating $file:"
-    diff "$file" <(echo "$content")  | grep -E "^[<>+-][^+-]"
+    diff "$file" <(echo "$content") | grep -E "^[<>+-][^+-]" || true
     echo "$content" > "$file"
   fi
 }
 
 configure_resource_limits() {
   # Parse cgroup info to find memory limit
-  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  if [ -f /sys/fs/cgroup/cgroup.controllers ] && [ -f /sys/fs/cgroup/memory.max ]; then
     TOTALMEM=$(cat /sys/fs/cgroup/memory.max)
   elif [ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
     TOTALMEM=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)
@@ -143,13 +142,74 @@ configure_resource_limits() {
     fi
     echo "log_min_duration_statement = $LOG_MIN_DURATION_STATEMENT"
 
-    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^shared_buffers =/ s/= .*/= ${SHARED_BUFFERS_LIMIT}MB/" $PGDATA/postgresql.conf)"
-    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?max_connections =/ s/.*/max_connections = ${MAX_DB_CONNECTIONS}/" $PGDATA/postgresql.conf)"
-    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?work_mem =/ s/.*/work_mem = ${WORK_MEM_LIMIT}MB/" $PGDATA/postgresql.conf)"
-    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?effective_cache_size =/ s/.*/effective_cache_size = ${EFFECTIVE_CACHE_SIZE_LIMIT}MB/" $PGDATA/postgresql.conf)"
-    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?max_locks_per_transaction =/ s/.*/max_locks_per_transaction = ${MAX_LOCKS_PER_TRANSACTION}/" $PGDATA/postgresql.conf)"
-    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?log_min_duration_statement =/ s/.*/log_min_duration_statement = ${LOG_MIN_DURATION_STATEMENT}/" $PGDATA/postgresql.conf)"
+    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^shared_buffers =/ s/= .*/= ${SHARED_BUFFERS_LIMIT}MB/" "$PGDATA/postgresql.conf")"
+    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?max_connections =/ s/.*/max_connections = ${MAX_DB_CONNECTIONS}/" "$PGDATA/postgresql.conf")"
+    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?work_mem =/ s/.*/work_mem = ${WORK_MEM_LIMIT}MB/" "$PGDATA/postgresql.conf")"
+    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?effective_cache_size =/ s/.*/effective_cache_size = ${EFFECTIVE_CACHE_SIZE_LIMIT}MB/" "$PGDATA/postgresql.conf")"
+    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?max_locks_per_transaction =/ s/.*/max_locks_per_transaction = ${MAX_LOCKS_PER_TRANSACTION}/" "$PGDATA/postgresql.conf")"
+    update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "/^#?log_min_duration_statement =/ s/.*/log_min_duration_statement = ${LOG_MIN_DURATION_STATEMENT}/" "$PGDATA/postgresql.conf")"
   fi
+}
+
+start_postgres() {
+  local ctl_args=(-D "$PGDATA" -w start)
+  if [ -n "${POSTGRES_PG_CTL_OPTS:-}" ]; then
+    ctl_args=(-D "$PGDATA" -o "$POSTGRES_PG_CTL_OPTS" -w start)
+  fi
+  PGUSER="${PGUSER:-postgres}" "$PG_BIN/pg_ctl" "${ctl_args[@]}"
+}
+
+resolve_runtime_roles() {
+  file_env 'POSTGRES_USER' 'postgres'
+  file_env 'POSTGRES_DB' 'postchain'
+  file_env 'POSTGRES_APP_USER' 'postchain_app'
+  file_env 'POSTGRES_APP_PASSWORD' "$POSTGRES_PASSWORD"
+
+  # Prefer runtime credentials passed from the master node when present.
+  if [ -n "${POSTCHAIN_DB_USERNAME:-}" ] && [ "$POSTCHAIN_DB_USERNAME" != 'postgres' ]; then
+    export POSTGRES_APP_USER="$POSTCHAIN_DB_USERNAME"
+  fi
+  if [ -n "${POSTCHAIN_DB_PASSWORD:-}" ]; then
+    export POSTGRES_APP_PASSWORD="$POSTCHAIN_DB_PASSWORD"
+  fi
+}
+
+detect_bootstrap_user() {
+  local candidate
+  local detected
+  for candidate in postgres "$POSTGRES_USER" postchain; do
+    [ -n "$candidate" ] || continue
+    if detected="$("$PG_BIN/psql" -AtX --username "$candidate" --dbname "$POSTGRES_DB" -c "SELECT rolname FROM pg_roles WHERE oid = 10" 2>/dev/null)" && [ -n "$detected" ]; then
+      echo "$detected"
+      return 0
+    fi
+  done
+  echo >&2 "Error: unable to connect as bootstrap superuser on database '$POSTGRES_DB'."
+  return 1
+}
+
+run_initdb_scripts() {
+  local admin_user="$1"
+  local psql=(
+    "$PG_BIN/psql" -v ON_ERROR_STOP=1
+    --username "$admin_user"
+    --dbname "$POSTGRES_DB"
+    -v "target_db=$POSTGRES_DB"
+    -v "app_user=$POSTGRES_APP_USER"
+    -v "app_password=$POSTGRES_APP_PASSWORD"
+  )
+
+  echo
+  for f in "$INITDB_DIR"/*; do
+    [ -e "$f" ] || continue
+    case "$f" in
+      *.sh)     echo "$0: running $f"; . "$f" ;;
+      *.sql)    echo "$0: running $f"; "${psql[@]}" -f "$f"; echo ;;
+      *.sql.gz) echo "$0: running $f"; gunzip -c "$f" | "${psql[@]}"; echo ;;
+      *)        echo "$0: ignoring $f" ;;
+    esac
+    echo
+  done
 }
 
 if [ "${1:0:1}" = '-' ]; then
@@ -163,14 +223,14 @@ if [ "$1" = 'postgres' ]; then
 	chmod 700 "$PGDATA" 2>/dev/null || :
 
 	# Look to see if we marked the db as initialized
-  ALREADY_INITED=$PGDATA/.db-initialized
+  ALREADY_INITED="$PGDATA/.db-initialized"
   if [ ! -e "$ALREADY_INITED" ]; then
 
     echo "Initializing a new database"
 
 		file_env 'POSTGRES_INITDB_ARGS'
 		# Clean up data directory if there is anything in it
-		rm -rf $PGDATA/*
+		rm -rf "${PGDATA:?}"/*
 		if [ "$POSTGRES_INITDB_XLOGDIR" ]; then
 			export POSTGRES_INITDB_ARGS="$POSTGRES_INITDB_ARGS --xlogdir $POSTGRES_INITDB_XLOGDIR"
 		fi
@@ -180,45 +240,56 @@ if [ "$1" = 'postgres' ]; then
 		configure_resource_limits
 
 		# starting the database server
-		PGUSER="${PGUSER:-postgres}" \
-    "$PG_BIN/pg_ctl" -D "$PGDATA" -w start
+		start_postgres
 
-		file_env 'POSTGRES_USER' 'postgres'
-		file_env 'POSTGRES_DB' "$POSTGRES_USER"
+		resolve_runtime_roles
 
     psql=("$PG_BIN/psql" -v ON_ERROR_STOP=1)
 
 		if [ "$POSTGRES_DB" != 'postgres' ]; then
-			"${psql[@]}" --username postgres <<-EOSQL
-				CREATE DATABASE "$POSTGRES_DB" ;
+			"${psql[@]}" --username postgres -v "target_db=$POSTGRES_DB" <<-EOSQL
+				SELECT format('CREATE DATABASE %I', :'target_db')
+				WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'target_db')\gexec
 			EOSQL
 			echo
 		fi
 
-		if [ "$POSTGRES_USER" = 'postgres' ]; then
-			op='ALTER'
-		else
-			op='CREATE'
-		fi
-		"${psql[@]}" --username postgres <<-EOSQL
-			$op USER "$POSTGRES_USER" WITH SUPERUSER $pass ;
-		EOSQL
-		echo
-
-		psql+=( --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" )
-
-		echo
-		for f in /docker-entrypoint-initdb.d/*; do
-			case "$f" in
-				*.sh)     echo "$0: running $f"; . "$f" ;;
-				*.sql)    echo "$0: running $f"; "${psql[@]}" -f "$f"; echo ;;
-				*.sql.gz) echo "$0: running $f"; gunzip -c "$f" | "${psql[@]}"; echo ;;
-				*)        echo "$0: ignoring $f" ;;
-			esac
+		if [ -n "$POSTGRES_PASSWORD" ]; then
+			"${psql[@]}" --username postgres -v "pg_pw=$POSTGRES_PASSWORD" <<-EOSQL
+				ALTER USER postgres WITH SUPERUSER PASSWORD :'pg_pw';
+			EOSQL
 			echo
-		done
+		fi
 
-		touch $ALREADY_INITED
+		if [ "$POSTGRES_USER" != 'postgres' ] && [ "$POSTGRES_USER" != "$POSTGRES_APP_USER" ]; then
+			"${psql[@]}" --username postgres \
+				-v "pg_user=$POSTGRES_USER" \
+				-v "pg_pw=$POSTGRES_PASSWORD" <<-EOSQL
+				\o /dev/null
+				SELECT set_config('postchain_init.pg_user', :'pg_user', false);
+				SELECT set_config('postchain_init.pg_pw', :'pg_pw', false);
+				\o
+				DO \$\$
+				DECLARE
+				    u text := current_setting('postchain_init.pg_user');
+				    p text := current_setting('postchain_init.pg_pw');
+				BEGIN
+				    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = u) THEN
+				        IF p <> '' THEN
+				            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT', u, p);
+				        ELSE
+				            EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT', u);
+				        END IF;
+				    END IF;
+				END
+				\$\$;
+			EOSQL
+			echo
+		fi
+
+		run_initdb_scripts postgres
+
+		touch "$ALREADY_INITED"
 
 		echo
 		echo 'PostgreSQL init process complete; ready for start up.'
@@ -229,25 +300,12 @@ if [ "$1" = 'postgres' ]; then
     configure_resource_limits
 
     # starting the database server
-    PGUSER="${PGUSER:-postgres}" \
-    "$PG_BIN/pg_ctl" -D "$PGDATA" -w start
+    start_postgres
 
-    file_env 'POSTGRES_USER' 'postgres'
-    file_env 'POSTGRES_DB' "$POSTGRES_USER"
+    resolve_runtime_roles
 
-    psql=( "$PG_BIN/psql" -v ON_ERROR_STOP=1 )
-    psql+=( --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" )
-
-    echo
-    for f in /docker-entrypoint-initdb.d/*; do
-            case "$f" in
-                    *.sh)     echo "$0: running $f"; . "$f" ;;
-                    *.sql)    echo "$0: running $f"; "${psql[@]}" -f "$f"; echo ;;
-                    *.sql.gz) echo "$0: running $f"; gunzip -c "$f" | "${psql[@]}"; echo ;;
-                    *)        echo "$0: ignoring $f" ;;
-            esac
-            echo
-    done
+    BOOTSTRAP_USER="$(detect_bootstrap_user)"
+    run_initdb_scripts "$BOOTSTRAP_USER"
 
     echo
     echo 'PostgreSQL REinit process complete; ready for start up.'
