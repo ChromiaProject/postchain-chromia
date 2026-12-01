@@ -4,8 +4,10 @@ Before you start a node, postgres must be installed. See official [postgres](htt
 documentation or start a postgres instance using Docker:
 
 ```shell
-docker run --name postgres -e POSTGRES_INITDB_ARGS="--lc-collate=C.UTF-8 --lc-ctype=C.UTF-8 --encoding=UTF-8" -e POSTGRES_PASSWORD=<postgres-user> -e POSTGRES_USER=<postgres-pw> -p 5432:5432 -d postgres:16.6-alpine3.21@sha256:aba1fab94626cf8b0f4549055214239a37e0a690f03f142b7bca05b9ed36c6db
+docker run --name postgres -e POSTGRES_INITDB_ARGS="--lc-collate=C.UTF-8 --lc-ctype=C.UTF-8 --encoding=UTF-8" -e POSTGRES_PASSWORD=[redacted] -e POSTGRES_USER=<postgres-pw> -p 127.0.0.1:5432:5432 -d postgres:16.6-alpine3.21@sha256:aba1fab94626cf8b0f4549055214239a37e0a690f03f142b7bca05b9ed36c6db
 ```
+
+> **Security Warning:** Never expose PostgreSQL (`5432`), the Admin gRPC port (`50051`), the Debug API (`7750`), or the master-to-subnode port (`9880` / `container.master-port`) on `0.0.0.0` / public interfaces. Bind them strictly to `127.0.0.1` or a private VPC network with host firewall / security-group rules, and use strong unique credentials per node.
 
 A node running Chromia can be started as a Docker container or as a native process. A node configuration file is 
 needed. See this sample file:
@@ -24,7 +26,7 @@ infrastructure=net.postchain.d1.D1MasterInfrastructureFactory
 
 # Storage
 database.username=<postgres-user>
-database.password=<postgres-pw>
+database.password=[redacted]
 database.schema=<postgres-schema>
 # Url to database. the host must point in respect to the nodes network. 
 # If node is run as a Docker container, and the db is also on Docker, then this would be the internal Docker host.
@@ -92,10 +94,14 @@ docker run -d --name postchain \
     -e POSTCHAIN_SUBNODE_USER=$(id -u):$(id -g) \    
     -p 9870:9870/tcp \
     -p 7740:7740/tcp \
-    -p 9880:9880/tcp \
+    -p 127.0.0.1:9880:9880/tcp \
     registry.gitlab.com/chromaway/postchain-chromia/chromaway/chromia-server:3.23.0 \
     run-node
 ```
+
+> **Security Warning (`:9880` / `container.master-port`):** Never expose the master-to-subnode port (`9880`, configured via `container.master-port`) on `0.0.0.0` or in a public Security Group / firewall. Bind `9880` strictly to `127.0.0.1` or an internal Docker/VPC interface, and restrict the node's public Security Group ingress to P2P (`9870/tcp`) only (plus `443`/`7740` only behind an authenticated reverse proxy where public REST access is required).
+
+> **Security Warning (`/var/run/docker.sock`):** Mounting the raw host Docker socket (`/var/run/docker.sock`) directly into the master container grants effective host-root privileges — any compromise of the master container allows spawning privileged containers or reading the host filesystem. In production, avoid mounting the raw Docker socket directly: run [rootless Docker](https://docs.docker.com/engine/security/rootless/) / Podman or place a scoped Docker socket proxy (such as `tecnativa/docker-socket-proxy` with only the required container/image/network endpoints enabled) in front of the daemon.
 
 > **Note:** Apple M4 CPUs may not be able to start up without disabling SVE, if you run into issues, please try using
 > `-e JAVA_TOOL_OPTIONS="-Xmx2g -XX:UseSVE=0"` instead in the command above.
@@ -159,10 +165,14 @@ docker run -d --name postchain \
     -e POSTCHAIN_SUBNODE_USER=$(id -u):$(id -g) \    
     -p 9870:9870/tcp \
     -p 7740:7740/tcp \
-    -p 9880:9880/tcp \
+    -p 127.0.0.1:9880:9880/tcp \
     registry.gitlab.com/chromaway/postchain-chromia/chromaway/chromia-server:3.23.0 \
     run-node
 ```
+
+> **Security Warning (`:9880` / `container.master-port`):** Never expose the master-to-subnode port (`9880`, configured via `container.master-port`) on `0.0.0.0` or in a public Security Group / firewall. Bind `9880` strictly to `127.0.0.1` or an internal Docker/VPC interface, and restrict the node's public Security Group ingress to P2P (`9870/tcp`) only (plus `443`/`7740` only behind an authenticated reverse proxy where public REST access is required).
+
+> **Security Warning (`/var/run/docker.sock`):** Mounting the raw host Docker socket (`/var/run/docker.sock`) directly into the master container grants effective host-root privileges — any compromise of the master container allows spawning privileged containers or reading the host filesystem. In production, avoid mounting the raw Docker socket directly: run [rootless Docker](https://docs.docker.com/engine/security/rootless/) / Podman or place a scoped Docker socket proxy (such as `tecnativa/docker-socket-proxy` with only the required container/image/network endpoints enabled) in front of the daemon.
 
 If running master node natively, it needs to be run as root and the quota tool `setquota` needs to be installed. 
 It can be found in the package `quota` in Debian and Ubuntu.

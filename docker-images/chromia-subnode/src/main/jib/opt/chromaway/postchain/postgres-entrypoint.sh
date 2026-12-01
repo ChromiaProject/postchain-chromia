@@ -49,40 +49,67 @@ file_env() {
 	unset "$fileVar"
 }
 
-configure_allow_all_hosts() {
-  # check password first so we can output the warning before postgres
-  # messes it up
+configure_pg_hba() {
+  # Require a non-empty password; fail closed instead of falling back to trust auth.
+  # Fall back to POSTCHAIN_DB_PASSWORD (set by master's ContainerConfigFactory) when
+  # POSTGRES_PASSWORD is not explicitly supplied so subnode containers never brick on boot.
   file_env 'POSTGRES_PASSWORD'
-  if [ "$POSTGRES_PASSWORD" ]; then
-    pass="PASSWORD '$POSTGRES_PASSWORD'"
-    authMethod=md5
-  else
-    # The - option suppresses leading tabs but *not* spaces. :)
-    cat >&2 <<-'EOWARN'
-      ****************************************************
-      WARNING: No password has been set for the database.
-               This will allow anyone with access to the
-               Postgres port to access your database. In
-               Docker's default configuration, this is
-               effectively any other container on the same
-               system.
-               Use "-e POSTGRES_PASSWORD=password" to set
-               it in "docker run".
-      ****************************************************
-EOWARN
-
-    pass=
-    authMethod=trust
+  local trimmed_password=[redacted]
+  if [ -z "${POSTGRES_PASSWORD:[redacted]}" ] || [ -z "$trimmed_password" ]; then
+    file_env 'POSTCHAIN_DB_PASSWORD'
+    local trimmed_fallback="${POSTCHAIN_DB_PASSWORD//[[:space:]]/}"
+    if [ -n "${POSTCHAIN_DB_PASSWORD:[redacted]}" ] && [ -n "$trimmed_fallback" ]; then
+      echo "Using POSTCHAIN_DB_PASSWORD as fallback for POSTGRES_PASSWORD"
+      export POSTGRES_PASSWORD=[redacted]
+      trimmed_password=[redacted]
+    fi
   fi
-  pg_hba_rule="host all all all $authMethod"
-
-  if ! egrep -q "^$pg_hba_rule" $PGDATA/pg_hba.conf; then
-    echo "Adding rule to pg_hba.conf: $pg_hba_rule"
-    {
-      echo
-      echo "$pg_hba_rule"
-    } >> "$PGDATA/pg_hba.conf"
+  if [ -z "${POSTGRES_PASSWORD:[redacted]}" ] || [ -z "$trimmed_password" ]; then
+    cat >&2 <<-'EOERR'
+      ****************************************************
+      ERROR: POSTGRES_PASSWORD (or POSTGRES_PASSWORD_FILE / POSTCHAIN_DB_PASSWORD) is not set or empty.
+             Refusing to initialize or start PostgreSQL without a password.
+             Supply a strong password via "-e POSTGRES_PASSWORD=[redacted]",
+             "-e POSTGRES_PASSWORD_FILE=[redacted]", or "-e POSTCHAIN_DB_PASSWORD=[redacted]".
+      ****************************************************
+EOERR
+    exit 1
   fi
+
+  local escaped_password=[redacted]
+  pass="PASSWORD '${escaped_password}'"
+  authMethod=scram-sha-256
+
+  # Ensure SCRAM-SHA-256 password hashing is active in postgresql.conf
+  if [ -f "$PGDATA/postgresql.conf" ]; then
+    if grep -Eq "^#?password_encryption[[:space:]]*=" "$PGDATA/postgresql.conf"; then
+      update_file_if_changed "$PGDATA/postgresql.conf" "$(sed -E "s|^#?password_encryption[[:space:]]*=.*|password_encryption = [redacted]" "$PGDATA/postgresql.conf")"
+    else
+      echo "password_encryption = [redacted]" >> "$PGDATA/postgresql.conf"
+    fi
+  fi
+
+  # Remove any legacy wildcard or trust/md5 host rules so first-match-wins cannot bypass scram-sha-256
+  if [ -f "$PGDATA/pg_hba.conf" ]; then
+    local cleaned_hba
+    cleaned_hba="$(grep -Ev '^[[:space:]]*host[[:space:]]+(all|replication)[[:space:]]+all[[:space:]]+(all|0\.0\.0\.0/0|::/0|127\.0\.0\.1/32|::1/128)[[:space:]]+(trust|md5)[[:space:]]*$' "$PGDATA/pg_hba.conf" || true)"
+    update_file_if_changed "$PGDATA/pg_hba.conf" "$cleaned_hba"
+  fi
+
+  # Restrict TCP access to loopback and local Docker bridge CIDRs using scram-sha-256.
+  # Operators with a custom container subnet can override POSTGRES_HBA_CIDRS.
+  local allowed_cidrs="${POSTGRES_HBA_CIDRS:-127.0.0.1/32 ::1/128 172.16.0.0/12}"
+  local cidr pg_hba_rule
+  for cidr in $allowed_cidrs; do
+    pg_hba_rule="host all all $cidr $authMethod"
+    if ! grep -Fqx "$pg_hba_rule" "$PGDATA/pg_hba.conf"; then
+      echo "Adding rule to pg_hba.conf: $pg_hba_rule"
+      {
+        echo
+        echo "$pg_hba_rule"
+      } >> "$PGDATA/pg_hba.conf"
+    fi
+  done
 }
 
 update_file_if_changed() {
@@ -98,7 +125,7 @@ update_file_if_changed() {
 
 configure_resource_limits() {
   # Parse cgroup info to find memory limit
-  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+  if [ -f /sys/fs/cgroup/cgroup.controllers ] && [ -f /sys/fs/cgroup/memory.max ]; then
     TOTALMEM=$(cat /sys/fs/cgroup/memory.max)
   elif [ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
     TOTALMEM=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)
@@ -176,7 +203,7 @@ if [ "$1" = 'postgres' ]; then
 		fi
 		eval "$PG_BIN/initdb --username=postgres $POSTGRES_INITDB_ARGS"
 
-    configure_allow_all_hosts
+    configure_pg_hba
 		configure_resource_limits
 
 		# starting the database server
@@ -188,22 +215,37 @@ if [ "$1" = 'postgres' ]; then
 
     psql=("$PG_BIN/psql" -v ON_ERROR_STOP=1)
 
-		if [ "$POSTGRES_DB" != 'postgres' ]; then
+		if [ "$POSTGRES_USER" = 'postgres' ]; then
 			"${psql[@]}" --username postgres <<-EOSQL
-				CREATE DATABASE "$POSTGRES_DB" ;
+				SET password_encryption = [redacted];
+				ALTER USER "$POSTGRES_USER" WITH $pass ;
+			EOSQL
+			echo
+		else
+			if [ "${POSTGRES_ALLOW_SUPERUSER:-false}" = 'true' ]; then
+				echo >&2 "WARNING: POSTGRES_ALLOW_SUPERUSER=true is set; granting SUPERUSER to $POSTGRES_USER"
+				role_attrs="SUPERUSER"
+			else
+				role_attrs="NOSUPERUSER NOCREATEDB NOCREATEROLE"
+			fi
+			"${psql[@]}" --username postgres <<-EOSQL
+				SET password_encryption = [redacted];
+				CREATE USER "$POSTGRES_USER" WITH $role_attrs $pass ;
 			EOSQL
 			echo
 		fi
 
-		if [ "$POSTGRES_USER" = 'postgres' ]; then
-			op='ALTER'
-		else
-			op='CREATE'
+		if [ "$POSTGRES_DB" != 'postgres' ]; then
+			"${psql[@]}" --username postgres <<-EOSQL
+				CREATE DATABASE "$POSTGRES_DB" OWNER "$POSTGRES_USER" ;
+			EOSQL
+			"${psql[@]}" --username postgres --dbname "$POSTGRES_DB" <<-EOSQL
+				ALTER SCHEMA public OWNER TO "$POSTGRES_USER" ;
+				GRANT ALL PRIVILEGES ON DATABASE "$POSTGRES_DB" TO "$POSTGRES_USER" ;
+				GRANT ALL ON SCHEMA public TO "$POSTGRES_USER" ;
+			EOSQL
+			echo
 		fi
-		"${psql[@]}" --username postgres <<-EOSQL
-			$op USER "$POSTGRES_USER" WITH SUPERUSER $pass ;
-		EOSQL
-		echo
 
 		psql+=( --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" )
 
@@ -225,7 +267,7 @@ if [ "$1" = 'postgres' ]; then
 		echo
   else
     # Ensure desired configuration is up to date
-    configure_allow_all_hosts
+    configure_pg_hba
     configure_resource_limits
 
     # starting the database server
@@ -234,6 +276,39 @@ if [ "$1" = 'postgres' ]; then
 
     file_env 'POSTGRES_USER' 'postgres'
     file_env 'POSTGRES_DB' "$POSTGRES_USER"
+
+    # Re-encrypt password with scram-sha-256 so existing databases upgraded from md5 keep working seamlessly,
+    # and revoke SUPERUSER / CREATEDB / CREATEROLE from pre-existing non-postgres application roles unless opted in.
+    if [ "$POSTGRES_USER" = 'postgres' ]; then
+      "$PG_BIN/psql" -v ON_ERROR_STOP=1 --username postgres <<-EOSQL
+        SET password_encryption = [redacted];
+        ALTER USER "$POSTGRES_USER" WITH $pass ;
+EOSQL
+    else
+      if [ "${POSTGRES_ALLOW_SUPERUSER:-false}" = 'true' ]; then
+        echo >&2 "WARNING: POSTGRES_ALLOW_SUPERUSER=true is set; preserving SUPERUSER on $POSTGRES_USER"
+        upgrade_role_attrs=""
+      else
+        upgrade_role_attrs="NOSUPERUSER NOCREATEDB NOCREATEROLE"
+      fi
+      # Ensure database and public schema ownership/grants are in place BEFORE demoting to NOSUPERUSER
+      # so upgraded subnode containers can still create schemas and tables.
+      if [ "$POSTGRES_DB" != 'postgres' ]; then
+        "$PG_BIN/psql" -v ON_ERROR_STOP=1 --username postgres <<-EOSQL
+          ALTER DATABASE "$POSTGRES_DB" OWNER TO "$POSTGRES_USER" ;
+          GRANT CREATE ON DATABASE "$POSTGRES_DB" TO "$POSTGRES_USER" ;
+          GRANT ALL PRIVILEGES ON DATABASE "$POSTGRES_DB" TO "$POSTGRES_USER" ;
+EOSQL
+        "$PG_BIN/psql" -v ON_ERROR_STOP=1 --username postgres --dbname "$POSTGRES_DB" <<-EOSQL
+          ALTER SCHEMA public OWNER TO "$POSTGRES_USER" ;
+          GRANT ALL ON SCHEMA public TO "$POSTGRES_USER" ;
+EOSQL
+      fi
+      "$PG_BIN/psql" -v ON_ERROR_STOP=1 --username postgres <<-EOSQL
+        SET password_encryption = [redacted];
+        ALTER USER "$POSTGRES_USER" WITH $upgrade_role_attrs $pass ;
+EOSQL
+    fi
 
     psql=( "$PG_BIN/psql" -v ON_ERROR_STOP=1 )
     psql+=( --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" )

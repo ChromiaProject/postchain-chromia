@@ -61,7 +61,7 @@
                             <POSTCHAIN_DIR>/opt/chromaway/postchain</POSTCHAIN_DIR>
                             <POSTGRES_DB>postchain</POSTGRES_DB>
                             <POSTGRES_USER>postchain</POSTGRES_USER>
-                            <POSTGRES_PASSWORD>postchain</POSTGRES_PASSWORD>
+                            <!-- POSTGRES_PASSWORD is intentionally not baked into the image; operators / the orchestrator must supply POSTGRES_PASSWORD (or POSTGRES_PASSWORD_FILE) at runtime. -->
                             <POSTGRES_INITDB_ARGS>"--lc-collate=C.UTF-8 --lc-ctype=C.UTF-8 --encoding=UTF-8"</POSTGRES_INITDB_ARGS>
                         </environment>
                         <creationTime>${git.commit.time}</creationTime>

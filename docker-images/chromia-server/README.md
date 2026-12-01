@@ -68,7 +68,7 @@ database.driverclass=org.postgresql.Driver
 database.url=jdbc:postgresql://host.docker.internal:5432/postchain
 
 database.username=postchain
-database.password=postchain
+database.password=[redacted]
 database.schema=postchain_single_dapp_
 
 api.port=7740
@@ -81,10 +81,12 @@ Start the server using
 docker run -it --rm \
     --name postchain \
     -h postchain \
-    -p 50051:50051 \
+    -p 127.0.0.1:50051:50051 \
     -p 9870:9870   \
     -p 7740:7740   \
     -v $(pwd)/config:/config/ \
     registry.gitlab.com/chromaway/postchain-chromia/chromaway/chromia-server:3.19.0 \
     run-server --node-config /config/node-config.properties
 ```
+
+> **Security Warning:** Never publish the Admin gRPC port (`50051`), PostgreSQL (`5432`), or the Debug API (`7750`) on `0.0.0.0` (e.g., `-p 50051:50051`). Always bind them to `127.0.0.1` or an isolated private VPC/firewall allowlist, and replace default `postchain`/`postchain` database credentials with strong unique passwords. Only the public REST API (`7740`, ideally behind an authenticated reverse proxy) and P2P port (`9870`) should be externally reachable.
