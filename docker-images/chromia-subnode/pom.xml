@@ -48,7 +48,7 @@
                 <configuration>
                     <allowInsecureRegistries>false</allowInsecureRegistries>
                     <from>
-                        <image>registry.gitlab.com/chromaway/core-tools/chromia-images/java21-postgres16:1.8.0@sha256:450107cabb319952333a9aa0149ba9cf79c72224290e4878f823fa7c988e81f1</image>
+                        <image>registry.gitlab.com/chromaway/core-tools/chromia-images/java21-postgres16:1.8.2@sha256:abb9855071bf3d89ccfea71ad460b5914e786d03ce95603e0160f071b378c7d2</image>
                     </from>
                     <container>
                         <appRoot>/opt/chromaway/postchain</appRoot>
