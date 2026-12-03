@@ -50,7 +50,7 @@
                 <configuration>
                     <allowInsecureRegistries>false</allowInsecureRegistries>
                     <from>
-                        <image>registry.gitlab.com/chromaway/core-tools/chromia-images/java21-quota:1.1.0@sha256:b46193620ba3b1a3514c85c2407b1ec9f684d7265174709ab355ed4b343547b9</image>
+                        <image>registry.gitlab.com/chromaway/core-tools/chromia-images/java21-quota:1.1.2@sha256:dd99ef2e5e378c4f12faf4b411b770e50c0599694fe96b0002729a18642b1685</image>
                     </from>
                     <container>
                         <appRoot>/opt/chromaway/postchain</appRoot>
