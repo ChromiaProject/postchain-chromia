@@ -30,11 +30,11 @@
     <properties>
         <revision>dev</revision>
         <postchain.version>3.49.26</postchain.version>
-        <postchain.client.version>3.39.7</postchain.client.version>
+        <postchain.client.version>3.39.9</postchain.client.version>
         <directory.chain.version>1.110.11</directory.chain.version>
         <rell.version>0.15.4</rell.version>
         <rell.maven.plugin.version>1.2.3</rell.maven.plugin.version>
-        <eif.version>0.33.0</eif.version>
+        <eif.version>0.33.2</eif.version>
         <web3j.version>4.13.0</web3j.version>
         <kotlin.version>2.3.0</kotlin.version>
         <kotlin.compiler.jvmTarget>21</kotlin.compiler.jvmTarget>
